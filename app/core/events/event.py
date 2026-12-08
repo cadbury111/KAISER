@@ -305,15 +305,63 @@ class EventType(str, Enum):
 
 
 
-def _freeze_container(data: Any) -> Any:
-    """Recursively freeze dictionaries and lists into immutable containers."""
-    if isinstance(data, dict):
-        return MappingProxyType({k: _freeze_container(v) for k, v in data.items()})
-    if isinstance(data, (list, tuple)):
-        return tuple(_freeze_container(item) for item in data)
-    if isinstance(data, set):
-        return frozenset(_freeze_container(item) for item in data)
-    return data
+def _freeze_container(data: Any, _active_ids: set[int] | None = None) -> Any:
+    """Recursively freeze dictionaries, lists, and sets into immutable containers.
+
+    Preserves set/frozenset semantics (`frozenset`), freezes dicts/MappingProxyType
+    into `MappingProxyType`, freezes lists/tuples into `tuple`, rejects cyclic
+    containers fail-closed with `ValueError`, and deep-copies non-primitive leaf
+    objects exactly once.
+    """
+    if data is None or isinstance(data, (bool, int, float, str, bytes)):
+        return data
+
+    is_container = isinstance(data, (dict, MappingProxyType, list, tuple, set, frozenset))
+    if is_container:
+        seen = _active_ids if _active_ids is not None else set()
+        obj_id = id(data)
+        if obj_id in seen:
+            raise ValueError("Cyclic container reference detected in Event payload or metadata.")
+        seen.add(obj_id)
+        try:
+            if isinstance(data, (dict, MappingProxyType)):
+                return MappingProxyType({k: _freeze_container(v, seen) for k, v in data.items()})
+            if isinstance(data, (list, tuple)):
+                return tuple(_freeze_container(item, seen) for item in data)
+            if isinstance(data, (set, frozenset)):
+                return frozenset(_freeze_container(item, seen) for item in data)
+        finally:
+            seen.discard(obj_id)
+
+    return copy.deepcopy(data)
+
+
+def _unfreeze_container(data: Any, _active_ids: set[int] | None = None) -> Any:
+    """Recursively convert frozen containers into detached mutable Python structures."""
+    if data is None or isinstance(data, (bool, int, float, str, bytes)):
+        return data
+
+    if isinstance(data, (dict, MappingProxyType, list, tuple, set, frozenset)):
+        seen = _active_ids if _active_ids is not None else set()
+        obj_id = id(data)
+        if obj_id in seen:
+            raise ValueError("Cyclic container reference detected during Event serialization.")
+        seen.add(obj_id)
+        try:
+            if isinstance(data, (dict, MappingProxyType)):
+                return {k: _unfreeze_container(v, seen) for k, v in data.items()}
+            if isinstance(data, (list, tuple)):
+                return [_unfreeze_container(item, seen) for item in data]
+            if isinstance(data, (set, frozenset)):
+                items = [_unfreeze_container(item, seen) for item in data]
+                try:
+                    return sorted(items)
+                except TypeError:
+                    return sorted(items, key=lambda x: (str(type(x)), repr(x)))
+        finally:
+            seen.discard(obj_id)
+
+    return copy.deepcopy(data)
 
 
 @dataclass(frozen=True)
@@ -389,8 +437,8 @@ class Event:
         resolved_event_id = event_id or uuid.uuid4().hex
         resolved_correlation_id = correlation_id or uuid.uuid4().hex
         resolved_timestamp = time.time() if timestamp is None else timestamp
-        clean_payload = copy.deepcopy(dict(payload or {}))
-        clean_metadata = copy.deepcopy(dict(metadata or {}))
+        clean_payload = dict(payload or {})
+        clean_metadata = dict(metadata or {})
 
         return cls(
             event_id=resolved_event_id,
@@ -422,6 +470,6 @@ class Event:
             "iso_timestamp": self.iso_timestamp,
             "source": self.source,
             "correlation_id": self.correlation_id,
-            "payload": copy.deepcopy(dict(self.payload)),
-            "metadata": copy.deepcopy(dict(self.metadata)),
+            "payload": _unfreeze_container(self.payload),
+            "metadata": _unfreeze_container(self.metadata),
         }

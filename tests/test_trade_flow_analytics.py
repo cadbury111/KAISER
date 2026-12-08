@@ -429,6 +429,504 @@ class TestConsensusLayerMicrostructureVisibility:
         assert report.synthesized_posture == "BULLISH"
 
 
+class TestStep92ATradeFlowOrderingHardening:
+    """Verifies Step 92A sequence watermark, rolling window chronological ordering, and price protection."""
+
+    def test_out_of_order_tick_preserves_watermark_price_timestamp_and_chronological_window(self) -> None:
+        """Delayed out-of-order ticks do not corrupt sequence watermark, latest price, timestamp, or rolling window."""
+        engine = TradeFlowEngine(rolling_window_size=3)
+
+        t1 = _create_tick(
+            symbol="TCS", price=3500.0, volume=10.0, aggressor_side=AggressorSide.BUY_INITIATED,
+            timestamp=100.0, sequence_number=10, trade_id="t_100",
+        )
+        t3 = _create_tick(
+            symbol="TCS", price=3520.0, volume=20.0, aggressor_side=AggressorSide.BUY_INITIATED,
+            timestamp=102.0, sequence_number=11, trade_id="t_102",
+        )
+        # Delayed tick arriving out-of-order (ts=101.0, seq=9)
+        t2_late = _create_tick(
+            symbol="TCS", price=3490.0, volume=15.0, aggressor_side=AggressorSide.SELL_INITIATED,
+            timestamp=101.0, sequence_number=9, trade_id="t_101",
+        )
+        # Next advancing tick seq=12 should NOT trigger a false gap because high watermark stayed 11!
+        t4 = _create_tick(
+            symbol="TCS", price=3530.0, volume=25.0, aggressor_side=AggressorSide.BUY_INITIATED,
+            timestamp=103.0, sequence_number=12, trade_id="t_103",
+        )
+        # Very old delayed tick older than the rolling window of size 3 (ts=90.0, seq=5)
+        t0_very_late = _create_tick(
+            symbol="TCS", price=3400.0, volume=50.0, aggressor_side=AggressorSide.SELL_INITIATED,
+            timestamp=90.0, sequence_number=5, trade_id="t_090",
+        )
+
+        engine.process_tick(t1)
+        res_t3 = engine.process_tick(t3)
+        assert res_t3.last_trade_price == 3520.0
+        assert res_t3.timestamp == 102.0
+
+        res_late = engine.process_tick(t2_late)
+        # Out-of-order tick counted once, latest price & timestamp NOT regressed
+        assert res_late.out_of_order_count == 1
+        assert res_late.sequence_gaps_detected == 0
+        assert res_late.last_trade_price == 3520.0
+        assert res_late.timestamp == 102.0
+
+        # Rolling window must remain chronologically sorted: [t1 (100), t2_late (101), t3 (102)]
+        state = engine._states["TCS"]
+        assert [t.trade_id for t in state.rolling_window] == ["t_100", "t_101", "t_102"]
+
+        res_t4 = engine.process_tick(t4)
+        # Watermark stayed at 11 so seq=12 produces zero false gaps
+        assert res_t4.sequence_gaps_detected == 0
+        assert res_t4.last_trade_price == 3530.0
+        assert res_t4.timestamp == 103.0
+        assert [t.trade_id for t in state.rolling_window] == ["t_101", "t_102", "t_103"]
+
+        # Very old tick (ts=90) counts in cumulative total volume, but must NOT enter full latest-3 rolling window
+        # nor regress latest price / timestamp
+        res_very_late = engine.process_tick(t0_very_late)
+        assert res_very_late.out_of_order_count == 2
+        assert res_very_late.last_trade_price == 3530.0
+        assert res_very_late.timestamp == 103.0
+        assert res_very_late.total_traded_volume == 120.0
+        assert [t.trade_id for t in state.rolling_window] == ["t_101", "t_102", "t_103"]
+        # Rolling window contains t_101 (sell 15), t_102 (buy 20), t_103 (buy 25) -> rolling_total = 60.0
+        assert res_very_late.rolling_total_volume == 60.0
+        assert res_very_late.rolling_buy_volume == 45.0
+        assert res_very_late.rolling_sell_volume == 15.0
+
+    def test_duplicate_trade_id_preserves_tfi_ewma_invariance(self) -> None:
+        """D-02: Rejected duplicate trade_id must increment duplicates_rejected without mutating tfi_ewma."""
+        engine = TradeFlowEngine(rolling_window_size=10, ewma_alpha=0.5)
+
+        # Build state where cumulative TFI differs from current tfi_ewma
+        t1 = _create_tick(
+            symbol="INFY", price=1500.0, volume=100.0, aggressor_side=AggressorSide.BUY_INITIATED,
+            timestamp=100.0, sequence_number=1, trade_id="ewma_1",
+        )
+        t2 = _create_tick(
+            symbol="INFY", price=1505.0, volume=100.0, aggressor_side=AggressorSide.SELL_INITIATED,
+            timestamp=101.0, sequence_number=2, trade_id="ewma_2",
+        )
+        r1 = engine.process_tick(t1)
+        assert r1.trade_flow_imbalance == 1.0
+        assert r1.tfi_ewma == 1.0
+
+        r2 = engine.process_tick(t2)
+        # cum_tfi = 0.0, ewma = 0.5 * 0.0 + 0.5 * 1.0 = 0.5
+        assert r2.trade_flow_imbalance == 0.0
+        assert pytest.approx(r2.tfi_ewma, rel=1e-6) == 0.5
+
+        # Send duplicate trade_id="ewma_2": must NOT move tfi_ewma from 0.5 toward 0.0!
+        dup = engine.process_tick(t2)
+        assert dup.duplicates_rejected == 1
+        assert dup.total_traded_volume == 200.0
+        assert pytest.approx(dup.tfi_ewma, rel=1e-6) == 0.5
+
+    def test_trade_flow_sequence_timestamp_disagreement_does_not_poison_watermark(self) -> None:
+        """D-05: Higher sequence with older timestamp must not poison latest accepted sequence watermark."""
+        engine = TradeFlowEngine(rolling_window_size=5)
+        t10 = _create_tick(
+            symbol="SBIN", price=600.0, volume=10.0, timestamp=100.0, sequence_number=10, trade_id="sb_10",
+        )
+        t12_old = _create_tick(
+            symbol="SBIN", price=590.0, volume=10.0, timestamp=90.0, sequence_number=12, trade_id="sb_12_old",
+        )
+        t11_new = _create_tick(
+            symbol="SBIN", price=605.0, volume=10.0, timestamp=101.0, sequence_number=11, trade_id="sb_11_new",
+        )
+
+        engine.process_tick(t10)
+        res_old = engine.process_tick(t12_old)
+        assert res_old.last_trade_price == 600.0
+        assert res_old.timestamp == 100.0
+
+        # Sequence 11 arriving at ts=101 MUST be accepted as latest price (not marked out-of-order by rejected seq 12!)
+        res_new = engine.process_tick(t11_new)
+        assert res_new.last_trade_price == 605.0
+        assert res_new.timestamp == 101.0
+        assert res_new.out_of_order_count == 1  # Only t12_old was out of order
+
+    def test_trade_flow_reentrant_subscriber_publication_order(self) -> None:
+        """D-04: Re-entrant subscriber on TradeFlowEngine must not deliver rev 2 before rev 1 to Subscriber B."""
+        from app.core.events import EventBus, EventType
+
+        bus = EventBus("tf_reentrant_bus")
+        engine = TradeFlowEngine(event_bus=bus)
+        sub_b_prices = []
+        triggered = False
+
+        def sub_a(ev) -> None:
+            nonlocal triggered
+            if not triggered:
+                triggered = True
+                engine.process_tick(
+                    _create_tick(symbol="REENT", price=200.0, timestamp=101.0, sequence_number=2, trade_id="re_2")
+                )
+
+        def sub_b(ev) -> None:
+            sub_b_prices.append(ev.payload["last_trade_price"])
+
+        evt_type = getattr(EventType, "TRADE_FLOW_ANALYTICS_UPDATED", "TRADE_FLOW_ANALYTICS_UPDATED")
+        bus.subscribe(evt_type, sub_a)
+        bus.subscribe(evt_type, sub_b)
+
+        engine.process_tick(
+            _create_tick(symbol="REENT", price=100.0, timestamp=100.0, sequence_number=1, trade_id="re_1")
+        )
+        assert sub_b_prices == [100.0, 200.0]
+
+
+class TestStep92ABD02DuplicateEwmaAndLateTradeMatrix:
+    """Comprehensive D-02 (10 tests), D-05/late-trade (14 tests), and Concurrency Tests 2 & 9."""
+
+    # --- 10 D-02 Duplicate-EWMA Tests ---
+
+    def test_d02_01_single_duplicate_after_first_trade_preserves_ewma(self) -> None:
+        engine = TradeFlowEngine(rolling_window_size=10, ewma_alpha=0.3)
+        t1 = _create_tick(trade_id="d01", aggressor_side=AggressorSide.BUY_INITIATED, timestamp=100.0, sequence_number=1)
+        r1 = engine.process_tick(t1)
+        r2 = engine.process_tick(t1)
+        assert r2.tfi_ewma == r1.tfi_ewma == 1.0
+        assert r2.duplicates_rejected == 1
+        assert r2.trade_count == 1
+
+    def test_d02_02_ten_repeated_duplicates_preserve_ewma_without_decay(self) -> None:
+        engine = TradeFlowEngine(rolling_window_size=10, ewma_alpha=0.5)
+        t1 = _create_tick(trade_id="a1", volume=100.0, aggressor_side=AggressorSide.BUY_INITIATED, timestamp=100.0, sequence_number=1)
+        t2 = _create_tick(trade_id="a2", volume=100.0, aggressor_side=AggressorSide.SELL_INITIATED, timestamp=101.0, sequence_number=2)
+        engine.process_tick(t1)
+        base = engine.process_tick(t2)
+        for idx in range(1, 11):
+            dup = engine.process_tick(t2)
+            assert dup.duplicates_rejected == idx
+            assert dup.tfi_ewma == pytest.approx(base.tfi_ewma, abs=1e-12)
+            assert dup.total_traded_volume == 200.0
+
+    def test_d02_03_alternating_duplicate_and_unique_matches_clean_ewma(self) -> None:
+        ticks = [
+            _create_tick(trade_id="u1", volume=60.0, aggressor_side=AggressorSide.BUY_INITIATED, timestamp=100.0, sequence_number=1),
+            _create_tick(trade_id="u2", volume=40.0, aggressor_side=AggressorSide.SELL_INITIATED, timestamp=101.0, sequence_number=2),
+            _create_tick(trade_id="u3", volume=50.0, aggressor_side=AggressorSide.BUY_INITIATED, timestamp=102.0, sequence_number=3),
+            _create_tick(trade_id="u4", volume=80.0, aggressor_side=AggressorSide.SELL_INITIATED, timestamp=103.0, sequence_number=4),
+        ]
+        clean_engine = TradeFlowEngine(rolling_window_size=10, ewma_alpha=0.4)
+        noisy_engine = TradeFlowEngine(rolling_window_size=10, ewma_alpha=0.4)
+        for t in ticks:
+            clean_res = clean_engine.process_tick(t)
+            noisy_engine.process_tick(t)
+            noisy_res = noisy_engine.process_tick(t)  # immediate duplicate
+        assert noisy_res.tfi_ewma == pytest.approx(clean_res.tfi_ewma, abs=1e-12)
+        assert noisy_res.duplicates_rejected == len(ticks)
+        assert noisy_res.trade_count == clean_res.trade_count == 4
+
+    def test_d02_04_mixed_buy_sell_parity_with_buried_duplicates(self) -> None:
+        unique_stream = [
+            _create_tick(trade_id=f"m_{i}", volume=10.0 * (i + 1),
+                         aggressor_side=(AggressorSide.BUY_INITIATED if i % 2 == 0 else AggressorSide.SELL_INITIATED),
+                         timestamp=200.0 + i, sequence_number=i + 1)
+            for i in range(6)
+        ]
+        ref = TradeFlowEngine(ewma_alpha=0.25)
+        dup_engine = TradeFlowEngine(ewma_alpha=0.25)
+        for t in unique_stream:
+            ref_last = ref.process_tick(t)
+            dup_last = dup_engine.process_tick(t)
+        # Replay historical duplicate #1 and #3
+        dup_engine.process_tick(unique_stream[1])
+        dup_last = dup_engine.process_tick(unique_stream[3])
+        assert dup_last.tfi_ewma == pytest.approx(ref_last.tfi_ewma, abs=1e-12)
+        assert dup_last.total_traded_volume == ref_last.total_traded_volume
+
+    def test_d02_05_duplicate_of_historical_trade_five_ticks_back(self) -> None:
+        engine = TradeFlowEngine(ewma_alpha=0.5)
+        hist = [
+            _create_tick(trade_id=f"h_{i}", volume=20.0, aggressor_side=AggressorSide.BUY_INITIATED, timestamp=100.0 + i, sequence_number=i + 1)
+            for i in range(5)
+        ]
+        for t in hist:
+            engine.process_tick(t)
+        t_sell = _create_tick(trade_id="h_sell", volume=100.0, aggressor_side=AggressorSide.SELL_INITIATED, timestamp=105.0, sequence_number=6)
+        before_dup = engine.process_tick(t_sell)
+        after_dup = engine.process_tick(hist[0])
+        assert after_dup.duplicates_rejected == 1
+        assert after_dup.tfi_ewma == pytest.approx(before_dup.tfi_ewma, abs=1e-12)
+        assert after_dup.trade_count == 6
+
+    def test_d02_06_duplicate_id_with_conflicting_payload_ignored_for_ewma_and_price(self) -> None:
+        engine = TradeFlowEngine(ewma_alpha=0.5)
+        t1 = _create_tick(trade_id="cid_1", price=1000.0, volume=50.0, aggressor_side=AggressorSide.BUY_INITIATED, timestamp=100.0, sequence_number=1)
+        t2 = _create_tick(trade_id="cid_2", price=1010.0, volume=50.0, aggressor_side=AggressorSide.SELL_INITIATED, timestamp=101.0, sequence_number=2)
+        engine.process_tick(t1)
+        base = engine.process_tick(t2)
+        spoof = _create_tick(trade_id="cid_2", price=9999.0, volume=5000.0, aggressor_side=AggressorSide.BUY_INITIATED, timestamp=999.0, sequence_number=99)
+        res = engine.process_tick(spoof)
+        assert res.duplicates_rejected == 1
+        assert res.last_trade_price == 1010.0
+        assert res.timestamp == 101.0
+        assert res.total_traded_volume == 100.0
+        assert res.tfi_ewma == pytest.approx(base.tfi_ewma, abs=1e-12)
+
+    def test_d02_07_duplicate_unknown_aggressor_preserves_ewma(self) -> None:
+        engine = TradeFlowEngine(ewma_alpha=0.5)
+        t1 = _create_tick(trade_id="uk1", volume=100.0, aggressor_side=AggressorSide.BUY_INITIATED, timestamp=100.0, sequence_number=1)
+        t_unk = _create_tick(trade_id="uk2", volume=50.0, aggressor_side=AggressorSide.UNKNOWN, timestamp=101.0, sequence_number=2)
+        engine.process_tick(t1)
+        base = engine.process_tick(t_unk)
+        dup = engine.process_tick(t_unk)
+        assert dup.unknown_volume == 50.0
+        assert dup.duplicates_rejected == 1
+        assert dup.tfi_ewma == pytest.approx(base.tfi_ewma, abs=1e-12)
+
+    def test_d02_08_duplicate_does_not_emit_eventbus_notification(self) -> None:
+        from app.core.events import EventBus, EventType
+
+        bus = EventBus("d02_dup_bus")
+        emitted = []
+        evt_type = getattr(EventType, "TRADE_FLOW_ANALYTICS_UPDATED", "TRADE_FLOW_ANALYTICS_UPDATED")
+        bus.subscribe(evt_type, lambda e: emitted.append(e))
+
+        engine = TradeFlowEngine(event_bus=bus)
+        t1 = _create_tick(trade_id="ev_dup", timestamp=100.0, sequence_number=1)
+        engine.process_tick(t1)
+        engine.process_tick(t1)
+        engine.process_tick(t1)
+        assert len(emitted) == 1
+
+    def test_d02_09_duplicate_after_out_of_order_tick_preserves_ewma(self) -> None:
+        engine = TradeFlowEngine(ewma_alpha=0.5)
+        t1 = _create_tick(trade_id="oo1", volume=100.0, aggressor_side=AggressorSide.BUY_INITIATED, timestamp=100.0, sequence_number=10)
+        t_late = _create_tick(trade_id="oo2", volume=100.0, aggressor_side=AggressorSide.SELL_INITIATED, timestamp=95.0, sequence_number=8)
+        engine.process_tick(t1)
+        base = engine.process_tick(t_late)
+        dup = engine.process_tick(t_late)
+        assert dup.out_of_order_count == 1
+        assert dup.duplicates_rejected == 1
+        assert dup.tfi_ewma == pytest.approx(base.tfi_ewma, abs=1e-12)
+
+    def test_d02_10_multi_symbol_duplicate_isolation(self) -> None:
+        engine = TradeFlowEngine(ewma_alpha=0.5)
+        ta1 = _create_tick(symbol="RELIANCE", trade_id="same_id", price=2500.0, volume=50.0, aggressor_side=AggressorSide.BUY_INITIATED, timestamp=100.0, sequence_number=1)
+        tb1 = _create_tick(symbol="TCS", trade_id="same_id", price=3500.0, volume=80.0, aggressor_side=AggressorSide.SELL_INITIATED, timestamp=100.0, sequence_number=1)
+        ra = engine.process_tick(ta1)
+        rb = engine.process_tick(tb1)
+        assert rb.duplicates_rejected == 0
+        assert rb.last_trade_price == 3500.0
+        assert ra.tfi_ewma == 1.0
+        assert rb.tfi_ewma == -1.0
+
+    # --- 14 Late-Trade, Disagreement & Bookkeeping Tests ---
+
+    def test_late_trade_01_updates_cumulative_volume_and_count(self) -> None:
+        engine = TradeFlowEngine(rolling_window_size=10)
+        engine.process_tick(_create_tick(trade_id="l1", volume=40.0, timestamp=102.0, sequence_number=5))
+        res = engine.process_tick(_create_tick(trade_id="l2", volume=25.0, timestamp=99.0, sequence_number=3))
+        assert res.total_traded_volume == 65.0
+        assert res.trade_count == 2
+        assert res.out_of_order_count == 1
+
+    def test_late_trade_02_updates_arrival_order_ewma_cleanly(self) -> None:
+        engine = TradeFlowEngine(ewma_alpha=0.5)
+        r1 = engine.process_tick(_create_tick(trade_id="e1", volume=100.0, aggressor_side=AggressorSide.BUY_INITIATED, timestamp=110.0, sequence_number=10))
+        assert r1.tfi_ewma == 1.0
+        r2 = engine.process_tick(_create_tick(trade_id="e2", volume=100.0, aggressor_side=AggressorSide.SELL_INITIATED, timestamp=105.0, sequence_number=9))
+        # cum_tfi=0.0, arrival-order EWMA = 0.5*0 + 0.5*1 = 0.5
+        assert r2.tfi_ewma == pytest.approx(0.5, abs=1e-9)
+
+    def test_late_trade_03_does_not_regress_last_trade_price_or_exchange(self) -> None:
+        engine = TradeFlowEngine()
+        engine.process_tick(_create_tick(trade_id="p1", price=1500.0, timestamp=200.0, sequence_number=10))
+        late = TradeTick(
+            symbol="RELIANCE", price=1400.0, volume=10.0, timestamp=190.0,
+            received_timestamp=201.0, trade_id="p_late", sequence_number=9,
+            aggressor_side=AggressorSide.SELL_INITIATED, exchange="BSE",
+        )
+        res = engine.process_tick(late)
+        assert res.last_trade_price == 1500.0
+        assert res.exchange == "NSE"
+
+    def test_late_trade_04_does_not_regress_last_timestamp(self) -> None:
+        engine = TradeFlowEngine()
+        engine.process_tick(_create_tick(trade_id="ts1", timestamp=500.0, sequence_number=10))
+        res = engine.process_tick(_create_tick(trade_id="ts0", timestamp=400.0, sequence_number=8))
+        assert res.timestamp == 500.0
+
+    def test_late_trade_05_does_not_regress_last_sequence_number(self) -> None:
+        engine = TradeFlowEngine()
+        engine.process_tick(_create_tick(symbol="LT5", trade_id="q1", timestamp=100.0, sequence_number=10))
+        engine.process_tick(_create_tick(symbol="LT5", trade_id="q0", timestamp=95.0, sequence_number=7))
+        assert engine._states["LT5"].last_sequence_number == 10
+        r3 = engine.process_tick(_create_tick(symbol="LT5", trade_id="q2", timestamp=101.0, sequence_number=11))
+        assert r3.sequence_gaps_detected == 0
+        assert engine._states["LT5"].last_sequence_number == 11
+
+    def test_late_trade_06_scenario_b_disagreement_preserves_accepted_watermark(self) -> None:
+        engine = TradeFlowEngine()
+        engine.process_tick(_create_tick(symbol="SCB", trade_id="b10", price=100.0, timestamp=100.0, sequence_number=10))
+        res_bad = engine.process_tick(_create_tick(symbol="SCB", trade_id="b20", price=90.0, timestamp=90.0, sequence_number=20))
+        assert engine._states["SCB"].last_sequence_number == 10
+        assert res_bad.last_trade_price == 100.0
+        assert res_bad.sequence_gaps_detected == 0
+        res_ok = engine.process_tick(_create_tick(symbol="SCB", trade_id="b11", price=102.0, timestamp=102.0, sequence_number=11))
+        assert engine._states["SCB"].last_sequence_number == 11
+        assert res_ok.last_trade_price == 102.0
+        assert res_ok.sequence_gaps_detected == 0
+
+    def test_late_trade_07_scenario_c_disagreement_preserves_timestamp_watermark(self) -> None:
+        engine = TradeFlowEngine()
+        engine.process_tick(_create_tick(symbol="SCC", trade_id="c10", price=100.0, timestamp=100.0, sequence_number=10))
+        res_bad = engine.process_tick(_create_tick(symbol="SCC", trade_id="c5", price=250.0, timestamp=120.0, sequence_number=5))
+        assert res_bad.timestamp == 100.0
+        assert res_bad.last_trade_price == 100.0
+        assert engine._states["SCC"].last_sequence_number == 10
+        res_ok = engine.process_tick(_create_tick(symbol="SCC", trade_id="c11", price=103.0, timestamp=103.0, sequence_number=11))
+        assert res_ok.timestamp == 103.0
+        assert res_ok.last_trade_price == 103.0
+
+    def test_late_trade_08_unknown_aggressor_strictly_preserved(self) -> None:
+        engine = TradeFlowEngine()
+        res = engine.process_tick(_create_tick(trade_id="u0", volume=75.0, aggressor_side=AggressorSide.UNKNOWN, timestamp=100.0, sequence_number=1))
+        assert res.buy_aggressor_volume == 0.0
+        assert res.sell_aggressor_volume == 0.0
+        assert res.unknown_volume == 75.0
+        assert res.trade_flow_imbalance == 0.0
+
+    def test_late_trade_09_out_of_order_unknown_updates_unknown_only(self) -> None:
+        engine = TradeFlowEngine()
+        engine.process_tick(_create_tick(trade_id="ub1", price=500.0, volume=40.0, aggressor_side=AggressorSide.BUY_INITIATED, timestamp=100.0, sequence_number=5))
+        res = engine.process_tick(_create_tick(trade_id="uu0", price=490.0, volume=60.0, aggressor_side=AggressorSide.UNKNOWN, timestamp=90.0, sequence_number=3))
+        assert res.unknown_volume == 60.0
+        assert res.buy_aggressor_volume == 40.0
+        assert res.sell_aggressor_volume == 0.0
+        assert res.last_trade_price == 500.0
+
+    def test_late_trade_10_rolling_window_retains_chronologically_latest(self) -> None:
+        engine = TradeFlowEngine(rolling_window_size=2)
+        engine.process_tick(_create_tick(symbol="RW2", trade_id="t100", timestamp=100.0, sequence_number=1))
+        engine.process_tick(_create_tick(symbol="RW2", trade_id="t102", timestamp=102.0, sequence_number=2))
+        engine.process_tick(_create_tick(symbol="RW2", trade_id="t101", timestamp=101.0, sequence_number=3))
+        ids = [t.trade_id for t in engine._states["RW2"].rolling_window]
+        assert ids == ["t101", "t102"]
+
+    def test_late_trade_11_same_timestamp_tie_breaking_uses_seq_then_arrival(self) -> None:
+        engine = TradeFlowEngine(rolling_window_size=5)
+        engine.process_tick(_create_tick(symbol="TIE", trade_id="tb", timestamp=100.0, sequence_number=2))
+        engine.process_tick(_create_tick(symbol="TIE", trade_id="ta", timestamp=100.0, sequence_number=1))
+        ids = [t.trade_id for t in engine._states["TIE"].rolling_window]
+        assert ids == ["ta", "tb"]
+
+    def test_late_trade_12_vwap_accurate_across_late_unique_fills(self) -> None:
+        engine = TradeFlowEngine()
+        engine.process_tick(_create_tick(trade_id="v1", price=100.0, volume=10.0, timestamp=102.0, sequence_number=2))
+        res = engine.process_tick(_create_tick(trade_id="v2", price=200.0, volume=10.0, timestamp=100.0, sequence_number=1))
+        assert res.vwap == pytest.approx(150.0, abs=1e-4)
+
+    def test_late_trade_13_dedup_cache_bounded_fifo_eviction(self) -> None:
+        engine = TradeFlowEngine()
+        sym = "EVICT"
+        for i in range(5005):
+            engine.process_tick(
+                _create_tick(symbol=sym, trade_id=f"id_{i}", price=100.0, volume=1.0, timestamp=1000.0 + i * 0.001, sequence_number=i + 1)
+            )
+        state = engine._states[sym]
+        assert len(state.seen_trade_ids) == 5000
+        # Recent ID is still rejected as duplicate
+        dup_recent = engine.process_tick(
+            _create_tick(symbol=sym, trade_id="id_5004", price=100.0, volume=1.0, timestamp=1006.0, sequence_number=5006)
+        )
+        assert dup_recent.duplicates_rejected == 1
+
+    def test_late_trade_14_clear_resets_publisher_epoch_and_symbol_state(self) -> None:
+        from app.core.events import EventBus
+
+        bus = EventBus("clear_tf_bus")
+        engine = TradeFlowEngine(event_bus=bus)
+        engine.process_tick(_create_tick(symbol="CLR", trade_id="c1", price=100.0, timestamp=100.0, sequence_number=1))
+        before_epoch = engine.get_publication_diagnostics()["epoch"]
+        engine.clear()
+        after_epoch = engine.get_publication_diagnostics()["epoch"]
+        assert after_epoch == before_epoch + 1
+        assert engine.get_latest("CLR") is None
+        res = engine.process_tick(_create_tick(symbol="CLR", trade_id="c1", price=200.0, timestamp=200.0, sequence_number=1))
+        assert res.duplicates_rejected == 0
+        assert res.last_trade_price == 200.0
+
+    # --- Deterministic Concurrency Tests 2 & 9 ---
+
+    def test_concurrency_2_delayed_thread_publication_order(self) -> None:
+        """Test 2: Thread 1 commits rev 1 then pauses before drain while Thread 2 commits & drains rev 2."""
+        import threading
+        from app.core.events import EventBus, EventType
+
+        bus = EventBus("tf_delayed_bus")
+        engine = TradeFlowEngine(event_bus=bus)
+        delivered_revs: List[int] = []
+        t1_paused = threading.Event()
+        release_t1 = threading.Event()
+
+        evt_type = getattr(EventType, "TRADE_FLOW_ANALYTICS_UPDATED", "TRADE_FLOW_ANALYTICS_UPDATED")
+        bus.subscribe(evt_type, lambda ev: delivered_revs.append(ev.metadata["analytics_version"]))
+
+        def hook(sym: str, rev: int) -> None:
+            if rev == 1:
+                t1_paused.set()
+                assert release_t1.wait(timeout=5.0)
+
+        engine._before_publish_hook = hook
+
+        t1 = threading.Thread(
+            target=lambda: engine.process_tick(
+                _create_tick(symbol="DEL", price=100.0, timestamp=100.0, sequence_number=1, trade_id="d1")
+            )
+        )
+        t1.start()
+        assert t1_paused.wait(timeout=5.0)
+
+        # Thread 2 ingests rev 2 while Thread 1 is paused before drain()
+        engine.process_tick(
+            _create_tick(symbol="DEL", price=200.0, timestamp=101.0, sequence_number=2, trade_id="d2")
+        )
+        release_t1.set()
+        t1.join(timeout=5.0)
+        assert not t1.is_alive()
+        assert delivered_revs == [1, 2]
+
+    def test_concurrency_9_clear_epoch_fence_drops_stale_trade_publication(self) -> None:
+        """Test 9: clear() advancing epoch while a thread pauses before drain drops the stale event."""
+        import threading
+        from app.core.events import EventBus, EventType
+
+        bus = EventBus("tf_epoch_bus")
+        engine = TradeFlowEngine(event_bus=bus)
+        delivered = []
+        paused = threading.Event()
+        release = threading.Event()
+
+        evt_type = getattr(EventType, "TRADE_FLOW_ANALYTICS_UPDATED", "TRADE_FLOW_ANALYTICS_UPDATED")
+        bus.subscribe(evt_type, lambda ev: delivered.append((ev.payload["symbol"], ev.payload["last_trade_price"])))
+
+        def hook(sym: str, rev: int) -> None:
+            if sym == "OLD" and rev == 1:
+                paused.set()
+                assert release.wait(timeout=5.0)
+
+        engine._before_publish_hook = hook
+        t1 = threading.Thread(
+            target=lambda: engine.process_tick(
+                _create_tick(symbol="OLD", price=111.0, timestamp=100.0, sequence_number=1, trade_id="o1")
+            )
+        )
+        t1.start()
+        assert paused.wait(timeout=5.0)
+        engine.clear()
+        release.set()
+        t1.join(timeout=5.0)
+        assert not t1.is_alive()
+        assert delivered == []
+        assert engine.get_publication_diagnostics()["stale_epoch_dropped"] >= 1
+
+
 class TestExecutionSafetyInvariants:
     """Verifies that Phase 3 Step 88 strictly preserves execution lock and broker isolation."""
 

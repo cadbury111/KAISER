@@ -38,9 +38,18 @@ import uuid
 
 from app.core.exceptions import ValidationError
 from app.core.logging_config import get_logger
-from app.market.depth_analytics import L2DepthAnalyticsEngine, MarketDepthAnalytics, compute_depth_analytics
-from app.market.models import OrderBookSnapshot, Quote, TradeTick
-from app.market.trade_flow import TradeFlowAnalytics, TradeFlowEngine
+from app.market._publication import OrderedSymbolPublisher
+from app.market.depth_analytics import (
+    DepthSlope,
+    L2DepthAnalyticsEngine,
+    MarketDepthAnalytics,
+    MicroPrice,
+    OrderBookImbalance,
+    WeightedSpread,
+    compute_depth_analytics,
+)
+from app.market.models import OrderBookLevel, OrderBookSnapshot, Quote, TradeTick
+from app.market.trade_flow import CombinedPressureDiagnostic, TradeFlowAnalytics, TradeFlowEngine
 
 logger = get_logger("market.coordinator")
 
@@ -93,32 +102,139 @@ IMMUTABLE_DOMAIN_MODELS = (
 )
 
 
+def _validate_domain_model(payload: Any) -> None:
+    """Verify nested fields of domain models before accepting them."""
+    if isinstance(payload, OrderBookSnapshot):
+        if not isinstance(payload.bids, tuple) or not all(isinstance(b, OrderBookLevel) for b in payload.bids):
+            raise ValidationError("OrderBookSnapshot bids must be a tuple of OrderBookLevel instances.")
+        if not isinstance(payload.asks, tuple) or not all(isinstance(a, OrderBookLevel) for a in payload.asks):
+            raise ValidationError("OrderBookSnapshot asks must be a tuple of OrderBookLevel instances.")
+    elif isinstance(payload, MarketDepthAnalytics):
+        if not isinstance(payload.imbalance, OrderBookImbalance):
+            raise ValidationError("MarketDepthAnalytics imbalance must be an OrderBookImbalance instance.")
+        if payload.micro_price is not None and not isinstance(payload.micro_price, MicroPrice):
+            raise ValidationError("MarketDepthAnalytics micro_price must be a MicroPrice instance.")
+        if payload.depth_slope is not None and not isinstance(payload.depth_slope, DepthSlope):
+            raise ValidationError("MarketDepthAnalytics depth_slope must be a DepthSlope instance.")
+        if payload.weighted_spread is not None and not isinstance(payload.weighted_spread, WeightedSpread):
+            raise ValidationError("MarketDepthAnalytics weighted_spread must be a WeightedSpread instance.")
+    elif isinstance(payload, TradeFlowAnalytics):
+        if payload.combined_diagnostic is not None and not isinstance(payload.combined_diagnostic, CombinedPressureDiagnostic):
+            raise ValidationError("TradeFlowAnalytics combined_diagnostic must be a CombinedPressureDiagnostic instance.")
+
+
 def _isolate_payload(payload: Any) -> Any:
-    """Defensively isolate event payload from caller-owned mutable references."""
-    if payload is None or isinstance(payload, (int, float, str, bool, bytes)):
-        return payload
-    if isinstance(payload, IMMUTABLE_DOMAIN_MODELS):
+    """Strictly validate and recursively freeze payload to guaranteed deeply immutable types.
+
+    Supported payload categories:
+    A. Immutable primitives:
+       - None
+       - bool
+       - int (excluding bool)
+       - str
+       - float (finite only; NaN and Inf are rejected)
+    B. Verified immutable domain models:
+       - Quote
+       - OrderBookSnapshot
+       - TradeTick
+       - MarketDepthAnalytics
+       - TradeFlowAnalytics
+    C. Standard compound collections:
+       - dict, MappingProxyType -> recursively frozen MappingProxyType (keys must be str)
+       - list, tuple -> recursively frozen tuple
+       - set, frozenset -> recursively frozen frozenset
+
+    Rejections (fail-closed with ValidationError):
+    - bytes (not supported; provide a UTF-8 string or hex representation)
+    - non-finite floats (NaN, Inf, -Inf)
+    - non-string dictionary keys
+    - unsupported mutable objects, custom class instances, and unverified dataclasses
+    - uncopyable or system objects (locks, sockets, file handles, generators)
+    """
+    if payload is None:
+        return None
+
+    if isinstance(payload, bool):
         return payload
 
-    try:
-        if isinstance(payload, (dict, MappingProxyType, list, tuple, set, frozenset)):
-            def _clean(obj: Any) -> Any:
-                if isinstance(obj, (dict, MappingProxyType)):
-                    return {k: _clean(v) for k, v in obj.items()}
-                elif isinstance(obj, list):
-                    return [_clean(v) for v in obj]
-                elif isinstance(obj, tuple):
-                    return tuple(_clean(v) for v in obj)
-                elif isinstance(obj, set):
-                    return {_clean(v) for v in obj}
-                elif isinstance(obj, frozenset):
-                    return frozenset(_clean(v) for v in obj)
-                return copy.deepcopy(obj)
-            return _clean(payload)
-        else:
-            return copy.deepcopy(payload)
-    except Exception as err:
-        raise ValidationError(f"Payload cannot be safely isolated: {err}") from err
+    if isinstance(payload, int):
+        return payload
+
+    if isinstance(payload, str):
+        return payload
+
+    if isinstance(payload, float):
+        if not math.isfinite(payload):
+            raise ValidationError(f"Payload floating-point values must be finite, got {payload}")
+        return payload
+
+    if isinstance(payload, bytes):
+        raise ValidationError(
+            "bytes payloads are not supported; provide a UTF-8 string or hex representation"
+        )
+
+    if isinstance(payload, IMMUTABLE_DOMAIN_MODELS):
+        _validate_domain_model(payload)
+        return payload
+
+    if isinstance(payload, (dict, MappingProxyType)):
+        frozen_dict = {}
+        for k, v in payload.items():
+            if not isinstance(k, str):
+                raise ValidationError(
+                    f"Dictionary keys must be strings for JSON safety, got {type(k).__name__}: {k!r}"
+                )
+            frozen_dict[k] = _isolate_payload(v)
+        return MappingProxyType(frozen_dict)
+
+    if isinstance(payload, (list, tuple)):
+        return tuple(_isolate_payload(item) for item in payload)
+
+    if isinstance(payload, (set, frozenset)):
+        return frozenset(_isolate_payload(item) for item in payload)
+
+    raise ValidationError(
+        f"Unsupported payload type: {type(payload).__name__}. Payload must be an immutable "
+        f"primitive, verified domain model, or standard frozen compound collection."
+    )
+
+
+def _serialize_payload_for_json(obj: Any) -> Any:
+    """Recursively convert frozen payload structures into clean, deterministic JSON-serializable types."""
+    if obj is None or isinstance(obj, (bool, int, str)):
+        return obj
+
+    if isinstance(obj, float):
+        if not math.isfinite(obj):
+            raise ValidationError(f"Non-finite float cannot be serialized to JSON: {obj}")
+        return obj
+
+    if hasattr(obj, "to_dict"):
+        return obj.to_dict()
+
+    if isinstance(obj, (dict, MappingProxyType)):
+        res = {}
+        for k, v in obj.items():
+            if not isinstance(k, str):
+                raise ValidationError(
+                    f"Dictionary keys must be strings for JSON serialization, got {type(k).__name__}: {k!r}"
+                )
+            res[k] = _serialize_payload_for_json(v)
+        return res
+
+    if isinstance(obj, (list, tuple)):
+        return [_serialize_payload_for_json(v) for v in obj]
+
+    if isinstance(obj, (set, frozenset)):
+        items = [_serialize_payload_for_json(v) for v in obj]
+        try:
+            return sorted(items)
+        except TypeError:
+            return sorted(items, key=lambda x: (str(type(x)), repr(x)))
+
+    raise ValidationError(
+        f"Unsupported object type for JSON serialization: {type(obj).__name__}"
+    )
 
 
 def normalize_timestamp(ts: Union[float, int, str]) -> float:
@@ -135,6 +251,8 @@ def normalize_timestamp(ts: Union[float, int, str]) -> float:
     Raises:
         ValidationError: If timestamp is non-finite, negative, zero, or unparseable.
     """
+    if isinstance(ts, bool):
+        raise ValidationError(f"Invalid timestamp value: {ts}")
     try:
         val = float(ts)
     except (ValueError, TypeError) as err:
@@ -203,7 +321,7 @@ class UnifiedMarketDataEvent:
         object.__setattr__(self, "received_timestamp", norm_recv)
 
         if self.sequence_number is not None:
-            if not isinstance(self.sequence_number, int) or self.sequence_number < 0:
+            if isinstance(self.sequence_number, bool) or not isinstance(self.sequence_number, int) or self.sequence_number < 0:
                 raise ValidationError(
                     f"sequence_number must be a non-negative integer, got {self.sequence_number}"
                 )
@@ -223,12 +341,7 @@ class UnifiedMarketDataEvent:
 
     def to_dict(self) -> Dict[str, Any]:
         """Convert into a JSON-serializable dictionary."""
-        if hasattr(self.payload, "to_dict"):
-            payload_dict = self.payload.to_dict()
-        elif isinstance(self.payload, (dict, MappingProxyType, list, tuple, set, frozenset)):
-            payload_dict = _unfreeze_mapping(self.payload)
-        else:
-            payload_dict = self.payload
+        payload_dict = _serialize_payload_for_json(self.payload)
         return {
             "symbol": self.symbol,
             "stream_type": self.stream_type.value,
@@ -352,29 +465,47 @@ class _SymbolStreamState:
         self.buffer_size = max(1, buffer_size)
         self.exchange = "NSE"
 
-        # Latest domain models
+        # Latest accepted domain models
         self.latest_quote: Optional[Quote] = None
         self.latest_depth_snapshot: Optional[OrderBookSnapshot] = None
         self.latest_depth_analytics: Optional[MarketDepthAnalytics] = None
         self.latest_trade: Optional[TradeTick] = None
         self.latest_trade_flow: Optional[TradeFlowAnalytics] = None
 
-        # Timestamps
+        # Explicit accepted per-channel sequences
+        self.latest_quote_sequence: Optional[int] = None
+        self.latest_depth_sequence: Optional[int] = None
+        self.latest_trade_sequence: Optional[int] = None
+
+        # Accepted timestamps (only advanced on accepted valid in-order events)
         self.stream_timestamps: Dict[str, float] = {}
         self.stream_received_timestamps: Dict[str, float] = {}
 
-        # Sequences & gaps
+        # Accepted sequence watermarks, observed sequences & fault counters
         self.last_sequences: Dict[str, int] = {}
+        self.observed_sequences: Dict[str, int] = {}
         self.sequence_gaps: Dict[str, int] = {"QUOTE": 0, "DEPTH": 0, "TRADE": 0}
         self.out_of_order_counts: Dict[str, int] = {"QUOTE": 0, "DEPTH": 0, "TRADE": 0}
+        self.duplicate_sequence_counts: Dict[str, int] = {"QUOTE": 0, "DEPTH": 0, "TRADE": 0}
+        self.duplicate_event_counts: Dict[str, int] = {"QUOTE": 0, "DEPTH": 0, "TRADE": 0}
+        self.rejected_counts: Dict[str, int] = {"QUOTE": 0, "DEPTH": 0, "TRADE": 0}
+
+        # Bounded FIFO deduplication tracking (prevents unbounded growth)
+        self.seen_event_ids: collections.OrderedDict[str, None] = collections.OrderedDict()
+        self.seen_trade_ids: collections.OrderedDict[str, None] = collections.OrderedDict()
+        self._max_seen_ids: int = 5000
+
+        # Initial unrecovered invalid/crossed depth error (cleared once valid depth arrives)
+        self._unrecovered_invalid_depth_error: Optional[str] = None
 
         # Bounded event ring buffers
         self.quote_buffer: Deque[UnifiedMarketDataEvent] = collections.deque(maxlen=self.buffer_size)
         self.depth_buffer: Deque[UnifiedMarketDataEvent] = collections.deque(maxlen=self.buffer_size)
         self.trade_buffer: Deque[UnifiedMarketDataEvent] = collections.deque(maxlen=self.buffer_size)
 
-        # Context history
+        # Context history & monotonic publication watermark
         self.context_history: Deque[SynchronizedMarketContext] = collections.deque(maxlen=self.buffer_size)
+        self.context_version: int = 0
 
 
 class MultiStreamMarketDataCoordinator:
@@ -396,6 +527,7 @@ class MultiStreamMarketDataCoordinator:
         state_store: Optional[Any] = None,
         clock: Optional[Callable[[], float]] = None,
         name: str = "multi_stream_coordinator",
+        max_pending_publications: int = 1024,
     ) -> None:
         self.name = name
         if max_cross_stream_skew_seconds <= 0:
@@ -416,9 +548,16 @@ class MultiStreamMarketDataCoordinator:
         self.state_store = state_store
 
         self._lock = threading.RLock()
+        self._publish_lock = threading.RLock()
         self._states: Dict[str, _SymbolStreamState] = {}
         self._latest_contexts: Dict[str, SynchronizedMarketContext] = {}
+        self._published_versions: Dict[str, int] = {}
         self._total_events_processed = 0
+        self._publisher = OrderedSymbolPublisher(
+            max_pending_per_symbol=max_pending_publications,
+            name=f"{name}_publisher",
+        )
+        self._before_publish_hook: Optional[Callable[[str, int], None]] = None
 
     @property
     def total_events_processed(self) -> int:
@@ -501,97 +640,317 @@ class MultiStreamMarketDataCoordinator:
         """Ingest a UnifiedMarketDataEvent deterministically and update synchronized context.
 
         Non-blocking: Never blocks waiting for other streams.
+        Protects accepted per-channel sequence/timestamp watermarks and latest state
+        against duplicate events (Scenario H), duplicate sequences (Scenario D),
+        sequence/timestamp disagreements (Scenarios B, C), and invalid/incompatible
+        channel payloads (Scenario E), and publishes monotonically per symbol outside locks.
 
         Args:
             event: Validated UnifiedMarketDataEvent.
 
         Returns:
-            SynchronizedMarketContext: Newly evaluated synchronized market context.
+            SynchronizedMarketContext: Newly evaluated or current synchronized market context.
         """
+        if not isinstance(event, UnifiedMarketDataEvent):
+            raise ValidationError(f"Expected UnifiedMarketDataEvent, got {type(event).__name__}")
+        if event.sequence_number is not None and (
+            isinstance(event.sequence_number, bool)
+            or not isinstance(event.sequence_number, int)
+            or event.sequence_number < 0
+        ):
+            raise ValidationError(f"Invalid event sequence_number: {event.sequence_number}")
+
+        should_publish = False
+        pub_symbol = event.symbol
+        pub_version = 0
+        before_hook: Optional[Callable[[str, int], None]] = None
+
         with self._lock:
             state = self._get_or_create_state(event.symbol)
             st_type = event.stream_type.value
 
-            # 1. Update Sequence & Out-of-Order Tracking
+            # 1. Duplicate Event ID Guard (Scenario H) - fail closed before any state mutation
+            if event.event_id in state.seen_event_ids:
+                state.duplicate_event_counts[st_type] += 1
+                state.rejected_counts[st_type] += 1
+                context = self._build_synchronized_context(state)
+                self._latest_contexts[state.symbol] = context
+                return context
+
+            state.seen_event_ids[event.event_id] = None
+            if len(state.seen_event_ids) > state._max_seen_ids:
+                state.seen_event_ids.popitem(last=False)
+
             if event.sequence_number is not None:
-                last_seq = state.last_sequences.get(st_type)
-                if last_seq is not None:
-                    expected_seq = last_seq + 1
-                    if event.sequence_number > expected_seq:
-                        state.sequence_gaps[st_type] += 1
-                        logger.warning(
-                            "Sequence gap on %s stream for %s: expected %d, got %d",
-                            st_type,
-                            event.symbol,
-                            expected_seq,
-                            event.sequence_number,
-                        )
-                    elif event.sequence_number < last_seq:
-                        state.out_of_order_counts[st_type] += 1
-                state.last_sequences[st_type] = event.sequence_number
+                prev_obs = state.observed_sequences.get(st_type)
+                state.observed_sequences[st_type] = (
+                    event.sequence_number if prev_obs is None else max(prev_obs, event.sequence_number)
+                )
 
-            # Check timestamp regression
-            last_ts = state.stream_timestamps.get(st_type, 0.0)
-            if last_ts > 0 and event.exchange_timestamp < last_ts:
-                state.out_of_order_counts[st_type] += 1
+            # 2. Pre-validate channel payload compatibility BEFORE mutating accepted watermarks (Scenario E)
+            is_compatible = True
+            is_diagnostic_mapping = isinstance(event.payload, MappingProxyType)
+            invalid_depth_reason: Optional[str] = None
+            precomputed_depth_analytics: Optional[MarketDepthAnalytics] = None
 
-            state.stream_timestamps[st_type] = max(last_ts, event.exchange_timestamp)
-            state.stream_received_timestamps[st_type] = event.received_timestamp
-
-            # 2. Update Channel-Specific Models
             if event.stream_type == MarketStreamType.QUOTE:
-                state.quote_buffer.append(event)
-                if isinstance(event.payload, Quote):
-                    state.latest_quote = event.payload
-                    state.exchange = event.payload.exchange
-
+                if not isinstance(event.payload, Quote) or event.payload.symbol != state.symbol:
+                    is_compatible = False
             elif event.stream_type == MarketStreamType.DEPTH:
-                state.depth_buffer.append(event)
-                if isinstance(event.payload, OrderBookSnapshot):
-                    state.latest_depth_snapshot = event.payload
-                    state.exchange = event.payload.exchange
-                    # Compute depth analytics via attached depth engine
-                    state.latest_depth_analytics = self.depth_engine.evaluate_snapshot(event.payload)
-
+                if not isinstance(event.payload, OrderBookSnapshot) or event.payload.symbol != state.symbol:
+                    is_compatible = False
+                elif not event.payload.is_valid:
+                    is_compatible = False
+                    invalid_depth_reason = "Latest OrderBookSnapshot is marked invalid or crossed"
+                else:
+                    try:
+                        precomputed_depth_analytics = self.depth_engine.evaluate_snapshot(event.payload)
+                        if not precomputed_depth_analytics.is_valid:
+                            is_compatible = False
+                            invalid_depth_reason = (
+                                precomputed_depth_analytics.error or "Depth analytics evaluation failed"
+                            )
+                    except Exception as err:
+                        is_compatible = False
+                        invalid_depth_reason = f"Depth evaluation error: {err}"
             elif event.stream_type == MarketStreamType.TRADE:
-                state.trade_buffer.append(event)
-                if isinstance(event.payload, TradeTick):
-                    state.latest_trade = event.payload
-                    state.exchange = event.payload.exchange
-                    # Process tick through attached trade flow engine
-                    state.latest_trade_flow = self.trade_flow_engine.process_tick(event.payload)
+                if not isinstance(event.payload, TradeTick) or event.payload.symbol != state.symbol:
+                    is_compatible = False
 
-            # 3. Synchronize Cross-Stream Context
-            context = self._build_synchronized_context(state)
-            self._latest_contexts[event.symbol] = context
-            state.context_history.append(context)
-            self._total_events_processed += 1
+            if not is_compatible:
+                state.rejected_counts[st_type] += 1
+                if is_diagnostic_mapping:
+                    if event.stream_type == MarketStreamType.QUOTE:
+                        state.quote_buffer.append(event)
+                    elif event.stream_type == MarketStreamType.DEPTH:
+                        state.depth_buffer.append(event)
+                    else:
+                        state.trade_buffer.append(event)
+                elif event.stream_type == MarketStreamType.DEPTH and invalid_depth_reason is not None:
+                    state.depth_buffer.append(event)
+                    if state.latest_depth_snapshot is None:
+                        # Unrecovered initial invalid depth surfaces SyncQuality.INVALID
+                        state._unrecovered_invalid_depth_error = invalid_depth_reason
+                        context = self._build_synchronized_context(state)
+                        self._latest_contexts[state.symbol] = context
+                        state.context_history.append(context)
+                        state.context_version += 1
+                        pub_version = state.context_version
+                        pub_symbol = state.symbol
+                        should_publish = True
+                        before_hook = self._enqueue_publication_locked(
+                            symbol=pub_symbol,
+                            pub_version=pub_version,
+                            context=context,
+                        )
+                        # Fall through outside lock to publish initial INVALID alert
+                if not should_publish:
+                    context = self._build_synchronized_context(state)
+                    self._latest_contexts[state.symbol] = context
+                    return context
+            else:
+                # 3. Duplicate Sequence Guard (Scenario D) - protect accepted state from overwrite
+                last_seq = state.last_sequences.get(st_type)
+                if event.sequence_number is not None and last_seq is not None and event.sequence_number == last_seq:
+                    state.duplicate_sequence_counts[st_type] += 1
+                    state.rejected_counts[st_type] += 1
+                    context = self._build_synchronized_context(state)
+                    self._latest_contexts[state.symbol] = context
+                    return context
 
-            # 4. Dispatch EventBus & StateStore
-            if self.event_bus is not None:
-                try:
-                    from app.core.events import Event, EventType
-                    evt_type = getattr(EventType, "MARKET_DATA_SYNCHRONIZED", "MARKET_DATA_SYNCHRONIZED")
-                    ev = Event.create(
-                        event_type=evt_type,
-                        payload=context.to_dict(),
-                        source=self.name,
+                # 4. Sequence / Timestamp Ordering Check BEFORE watermark mutation (Scenarios A, B, C)
+                last_ts = state.stream_timestamps.get(st_type, 0.0)
+                is_out_of_order_seq = (
+                    event.sequence_number is not None
+                    and last_seq is not None
+                    and event.sequence_number < last_seq
+                )
+                is_out_of_order_ts = last_ts > 0.0 and event.exchange_timestamp < last_ts
+                is_out_of_order = is_out_of_order_seq or is_out_of_order_ts
+
+                # Append valid channel event to isolated ring buffer
+                if event.stream_type == MarketStreamType.QUOTE:
+                    state.quote_buffer.append(event)
+                elif event.stream_type == MarketStreamType.DEPTH:
+                    state.depth_buffer.append(event)
+                else:
+                    state.trade_buffer.append(event)
+
+                if is_out_of_order:
+                    state.out_of_order_counts[st_type] += 1
+                    # Keep accepted watermarks, stream_timestamps, stream_received_timestamps, and latest models unchanged
+                    if event.stream_type == MarketStreamType.TRADE:
+                        # Process unique late trade flow safely without regressing latest_trade or coordinator watermarks
+                        state.latest_trade_flow = self.trade_flow_engine.process_tick(event.payload)
+                        state.seen_trade_ids[event.payload.trade_id] = None
+                        if len(state.seen_trade_ids) > state._max_seen_ids:
+                            state.seen_trade_ids.popitem(last=False)
+                else:
+                    # Accepted in-order progression: compute/validate side effects before committing watermarks
+                    is_duplicate_trade_id = (
+                        event.stream_type == MarketStreamType.TRADE
+                        and event.payload.trade_id in state.seen_trade_ids
                     )
-                    self.event_bus.publish(ev)
-                except Exception as err:
-                    logger.error("Failed to publish synchronized market context event: %s", err)
 
-            if self.state_store is not None:
-                try:
-                    self.state_store.update(
-                        "synchronized_market_contexts",
-                        {event.symbol: context.to_dict()},
-                        default={},
-                    )
-                except Exception as err:
-                    logger.error("Failed to update StateStore with synchronized context: %s", err)
+                    if event.stream_type == MarketStreamType.TRADE:
+                        state.latest_trade_flow = self.trade_flow_engine.process_tick(event.payload)
+                        if is_duplicate_trade_id:
+                            state.rejected_counts[st_type] += 1
+                            context = self._build_synchronized_context(state)
+                            self._latest_contexts[state.symbol] = context
+                            return context
+                        state.seen_trade_ids[event.payload.trade_id] = None
+                        if len(state.seen_trade_ids) > state._max_seen_ids:
+                            state.seen_trade_ids.popitem(last=False)
 
-            return context
+                    # Commit accepted sequence watermark & gap detection
+                    if event.sequence_number is not None:
+                        if last_seq is not None:
+                            expected_seq = last_seq + 1
+                            if event.sequence_number > expected_seq:
+                                state.sequence_gaps[st_type] += 1
+                                logger.warning(
+                                    "Sequence gap on %s stream for %s: expected %d, got %d",
+                                    st_type,
+                                    event.symbol,
+                                    expected_seq,
+                                    event.sequence_number,
+                                )
+                        state.last_sequences[st_type] = event.sequence_number
+
+                    # Commit accepted timestamps
+                    state.stream_timestamps[st_type] = event.exchange_timestamp
+                    prev_recv = state.stream_received_timestamps.get(st_type, 0.0)
+                    state.stream_received_timestamps[st_type] = max(prev_recv, event.received_timestamp)
+
+                    # Commit channel-specific accepted domain model & channel sequence
+                    if event.stream_type == MarketStreamType.QUOTE:
+                        state.latest_quote = event.payload
+                        state.latest_quote_sequence = event.sequence_number
+                        state.exchange = event.payload.exchange
+                    elif event.stream_type == MarketStreamType.DEPTH:
+                        state.latest_depth_snapshot = event.payload
+                        state.latest_depth_analytics = precomputed_depth_analytics
+                        state.latest_depth_sequence = event.sequence_number
+                        state._unrecovered_invalid_depth_error = None
+                        state.exchange = event.payload.exchange
+                    elif event.stream_type == MarketStreamType.TRADE:
+                        state.latest_trade = event.payload
+                        state.latest_trade_sequence = event.sequence_number
+                        state.exchange = event.payload.exchange
+
+                # 5. Synchronize Cross-Stream Context
+                context = self._build_synchronized_context(state)
+                self._latest_contexts[state.symbol] = context
+                state.context_history.append(context)
+                state.context_version += 1
+                pub_version = state.context_version
+                pub_symbol = state.symbol
+                self._total_events_processed += 1
+                should_publish = True
+                before_hook = self._enqueue_publication_locked(
+                    symbol=pub_symbol,
+                    pub_version=pub_version,
+                    context=context,
+                )
+
+        # 6. Drain queued StateStore & EventBus publications outside internal state lock
+        if should_publish and pub_version > 0:
+            try:
+                if before_hook is not None:
+                    before_hook(pub_symbol, pub_version)
+            finally:
+                self._publisher.drain(pub_symbol)
+
+        return context
+
+    def _enqueue_publication_locked(
+        self,
+        symbol: str,
+        pub_version: int,
+        context: SynchronizedMarketContext,
+    ) -> Optional[Callable[[str, int], None]]:
+        """Enqueue synchronized context publication under coordinator lock; return optional test hook."""
+        if self.state_store is None and self.event_bus is None:
+            return self._before_publish_hook
+
+        pub_epoch = self._publisher.current_epoch
+        ctx_dict = context.to_dict()
+
+        state_store_fn: Optional[Callable[[], None]] = None
+        if self.state_store is not None:
+            store_ref = self.state_store
+
+            def _write_state_store(
+                _sym: str = symbol,
+                _rev: int = pub_version,
+                _epoch: int = pub_epoch,
+                _ctx_dict: Dict[str, Any] = ctx_dict,
+            ) -> None:
+                if self._publisher.current_epoch != _epoch:
+                    return
+                store_ref.update(
+                    "synchronized_market_contexts",
+                    {_sym: _ctx_dict},
+                    default={},
+                )
+                with self._publish_lock:
+                    self._published_versions[_sym] = _rev
+
+            state_store_fn = _write_state_store
+
+        event_bus_fn: Optional[Callable[[], None]] = None
+        if self.event_bus is not None:
+            bus_ref = self.event_bus
+            coord_name = self.name
+
+            def _emit_event(
+                _sym: str = symbol,
+                _rev: int = pub_version,
+                _epoch: int = pub_epoch,
+                _ctx_dict: Dict[str, Any] = ctx_dict,
+            ) -> None:
+                if self._publisher.current_epoch != _epoch:
+                    return
+                from app.core.events import Event, EventType
+                evt_type = getattr(EventType, "MARKET_DATA_SYNCHRONIZED", "MARKET_DATA_SYNCHRONIZED")
+                ev = Event.create(
+                    event_type=evt_type,
+                    payload=_ctx_dict,
+                    metadata={"symbol": _sym, "context_version": _rev, "epoch": _epoch},
+                    source=coord_name,
+                )
+                bus_ref.publish(ev)
+
+            event_bus_fn = _emit_event
+
+        self._publisher.enqueue(
+            symbol=symbol,
+            epoch=pub_epoch,
+            revision=pub_version,
+            state_store_fn=state_store_fn,
+            event_bus_fn=event_bus_fn,
+        )
+        return self._before_publish_hook
+
+    def _publish_synchronized_context(
+        self,
+        symbol: str,
+        pub_version: int,
+        context: SynchronizedMarketContext,
+    ) -> None:
+        """Enqueue and drain a synchronized context publication outside state lock."""
+        with self._lock:
+            before_hook = self._enqueue_publication_locked(
+                symbol=symbol,
+                pub_version=pub_version,
+                context=context,
+            )
+        try:
+            if before_hook is not None:
+                before_hook(symbol, pub_version)
+        finally:
+            self._publisher.drain(symbol)
 
     def _build_synchronized_context(self, state: _SymbolStreamState) -> SynchronizedMarketContext:
         """Internal helper to calculate cross-stream skew and synchronization quality."""
@@ -604,9 +963,9 @@ class MultiStreamMarketDataCoordinator:
         if state.latest_trade is None:
             missing.append("TRADE")
 
-        # Context reference timestamp (maximum available exchange timestamp)
+        # Context reference timestamp (maximum available accepted exchange timestamp)
         present_ts = list(state.stream_timestamps.values())
-        context_ts = max(present_ts) if present_ts else time.time()
+        context_ts = max(present_ts) if present_ts else self.clock()
 
         # Pairwise cross-stream skew calculations
         skews_ms: Dict[str, float] = {}
@@ -637,6 +996,9 @@ class MultiStreamMarketDataCoordinator:
         if state.latest_depth_snapshot is not None and not state.latest_depth_snapshot.is_valid:
             is_valid = False
             error_msg = "Latest OrderBookSnapshot is marked invalid or crossed"
+        elif state.latest_depth_snapshot is None and state._unrecovered_invalid_depth_error:
+            is_valid = False
+            error_msg = state._unrecovered_invalid_depth_error
 
         # Staleness check
         is_stale = False
@@ -665,8 +1027,17 @@ class MultiStreamMarketDataCoordinator:
 
         sequence_status = {
             "last_sequences": dict(state.last_sequences),
+            "observed_sequences": dict(state.observed_sequences),
+            "channel_sequences": {
+                "QUOTE": state.latest_quote_sequence,
+                "DEPTH": state.latest_depth_sequence,
+                "TRADE": state.latest_trade_sequence,
+            },
             "sequence_gaps": dict(state.sequence_gaps),
             "out_of_order_counts": dict(state.out_of_order_counts),
+            "duplicate_sequence_counts": dict(state.duplicate_sequence_counts),
+            "duplicate_event_counts": dict(state.duplicate_event_counts),
+            "rejected_counts": dict(state.rejected_counts),
         }
 
         return SynchronizedMarketContext(
@@ -724,9 +1095,20 @@ class MultiStreamMarketDataCoordinator:
                 "trades_buffered": len(state.trade_buffer),
             }
 
+    def get_publication_diagnostics(self) -> Dict[str, int]:
+        """Return bounded ordered-publication telemetry for this coordinator."""
+        return self._publisher.get_diagnostics()
+
+    def get_symbol_publication_status(self, symbol: str) -> Dict[str, object]:
+        """Return per-symbol StateStore/EventBus publication bookkeeping."""
+        return self._publisher.get_symbol_status(symbol)
+
     def clear(self) -> None:
-        """Clear all coordinator in-memory state."""
+        """Clear all coordinator in-memory state and fence pending publications."""
         with self._lock:
+            self._publisher.reset()
             self._states.clear()
             self._latest_contexts.clear()
             self._total_events_processed = 0
+            with self._publish_lock:
+                self._published_versions.clear()

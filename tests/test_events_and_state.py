@@ -8,9 +8,11 @@ Comprehensive tests verifying:
 """
 
 import copy
+import json
 import threading
 import time
 from dataclasses import FrozenInstanceError
+from types import MappingProxyType
 from typing import List
 
 import pytest
@@ -160,6 +162,67 @@ class TestEventModel:
         # Mutating data dict must not alter the event
         data["payload"]["symbol"] = "CHANGED"
         assert event.payload["symbol"] == "RELIANCE"
+
+    def test_event_to_dict_nested_mapping_proxy_and_collections_json_serializable(self) -> None:
+        """Step 92A: Nested MappingProxyType, tuples, and sets serialize cleanly via to_dict() and JSON."""
+        nested_payload = {
+            "sequence_status": {
+                "last_sequences": {"QUOTE": 10, "DEPTH": 5},
+                "sequence_gaps": MappingProxyType({"QUOTE": 0, "DEPTH": 1}),
+            },
+            "missing_streams": ("TRADE",),
+            "tags": {"b_tag", "a_tag"},
+        }
+        event = Event.create(
+            event_type=EventType.MARKET_DATA_SYNCHRONIZED,
+            source="multi_stream_coordinator",
+            payload=nested_payload,
+            metadata={"nested_meta": MappingProxyType({"version": 1})},
+        )
+
+        # Nested structures inside Event remain deeply frozen
+        assert isinstance(event.payload["sequence_status"], MappingProxyType)
+        assert isinstance(event.payload["sequence_status"]["sequence_gaps"], MappingProxyType)
+
+        # to_dict() cleanly unfreezes nested containers for JSON serialization
+        serialized_dict = event.to_dict()
+        assert isinstance(serialized_dict["payload"]["sequence_status"], dict)
+        assert isinstance(serialized_dict["payload"]["sequence_status"]["sequence_gaps"], dict)
+        assert serialized_dict["payload"]["missing_streams"] == ["TRADE"]
+        assert serialized_dict["payload"]["tags"] == ["a_tag", "b_tag"]
+
+        json_str = json.dumps(serialized_dict)
+        parsed = json.loads(json_str)
+        assert parsed["payload"]["sequence_status"]["sequence_gaps"]["DEPTH"] == 1
+        assert parsed["metadata"]["nested_meta"]["version"] == 1
+
+        # Mutating exported nested dict cannot affect immutable Event
+        serialized_dict["payload"]["sequence_status"]["sequence_gaps"]["DEPTH"] = 999
+        assert event.payload["sequence_status"]["sequence_gaps"]["DEPTH"] == 1
+
+    def test_event_create_preserves_frozenset_semantics_and_constructor_parity(self) -> None:
+        """D-03: Event.create() must preserve set/frozenset as frozenset matching Event() constructor."""
+        payload = {"tags": {"alpha", "beta"}, "frozen": frozenset({1, 2}), "nested": {"s": {10, 20}}}
+        ev_factory = Event.create(
+            event_type=EventType.MARKET_DATA_SYNCHRONIZED,
+            source="test_source",
+            payload=payload,
+        )
+        ev_direct = Event(
+            event_id=ev_factory.event_id,
+            event_type=ev_factory.event_type,
+            timestamp=ev_factory.timestamp,
+            source="test_source",
+            correlation_id=ev_factory.correlation_id,
+            payload=payload,
+            metadata={},
+        )
+
+        assert isinstance(ev_direct.payload["tags"], frozenset)
+        assert isinstance(ev_factory.payload["tags"], frozenset)
+        assert isinstance(ev_factory.payload["frozen"], frozenset)
+        assert isinstance(ev_factory.payload["nested"]["s"], frozenset)
+        assert ev_factory.payload == ev_direct.payload
 
 
 # ==============================================================================
@@ -553,3 +616,101 @@ class TestEventAndStateIntegration:
         # State updated despite buggy_logger crashing
         assert store.get("quotes")["RELIANCE"] == 2980.50
         assert len(bus.get_recent_failures()) == 1
+
+
+class TestStep92ABD03EventContractHardening:
+    """Comprehensive D-03 regression matrix: cycles, detached JSON serialization, PYTHONHASHSEED determinism."""
+
+    def test_cyclic_containers_rejected_cleanly_while_dag_sharing_allowed(self) -> None:
+        """Self-referential dict/list cycles raise ValueError cleanly; DAG shared sub-objects succeed."""
+        cyclic_dict: Dict[str, Any] = {"a": 1}
+        cyclic_dict["self"] = cyclic_dict
+        with pytest.raises(ValueError, match="Cyclic"):
+            Event.create(event_type=EventType.SYSTEM_HEALTH_CHECK, source="cycle_test", payload=cyclic_dict)
+
+        cyclic_list: List[Any] = [1, 2]
+        cyclic_list.append(cyclic_list)
+        with pytest.raises(ValueError, match="Cyclic"):
+            Event.create(event_type=EventType.SYSTEM_HEALTH_CHECK, source="cycle_test", payload={"items": cyclic_list})
+
+        # Non-cyclic shared diamond DAG reference MUST succeed
+        shared_leaf = {"k": [1, 2, 3]}
+        dag_payload = {"left": shared_leaf, "right": shared_leaf}
+        ev = Event.create(event_type=EventType.SYSTEM_HEALTH_CHECK, source="dag_test", payload=dag_payload)
+        assert ev.payload["left"]["k"] == (1, 2, 3)
+        assert ev.payload["right"]["k"] == (1, 2, 3)
+        shared_leaf["k"].append(999)
+        assert ev.payload["left"]["k"] == (1, 2, 3)
+
+    def test_detached_serialization_and_strict_json_allow_nan_false(self) -> None:
+        """Event.to_dict() produces strict JSON-safe detached dicts unaffected by post-create mutation."""
+        tags = {"alpha", "beta", "gamma"}
+        nested = {"list": [1, {"inner_set": {10, 20}}], "tags": tags}
+        ev = Event.create(
+            event_type=EventType.MARKET_QUOTE_UPDATED,
+            payload=nested,
+            metadata={"flags": {"live_blocked", "paper_off"}},
+            source="unit_test",
+        )
+        # Mutate original inputs
+        tags.add("mutated")
+        nested["list"][0] = 999
+        nested["list"][1]["inner_set"].add(30)
+
+        as_dict = ev.to_dict()
+        # Verify nested containers unfrozen/detached properly for strict JSON
+        raw_json = json.dumps(as_dict, allow_nan=False)
+        parsed = json.loads(raw_json)
+        assert parsed["payload"]["tags"] == ["alpha", "beta", "gamma"]
+        assert parsed["payload"]["list"][0] == 1
+        assert parsed["payload"]["list"][1]["inner_set"] == [10, 20]
+        assert parsed["metadata"]["flags"] == ["live_blocked", "paper_off"]
+
+        # Mutate returned to_dict() and verify internal Event stays isolated
+        as_dict["payload"]["tags"].append("tampered")
+        assert ev.payload["tags"] == frozenset({"alpha", "beta", "gamma"})
+
+    def test_repeated_serialization_determinism(self) -> None:
+        """Repeated to_dict() calls on mixed-type sets yield identical canonical JSON ordering."""
+        ev = Event.create(
+            event_type=EventType.SYSTEM_HEALTH_CHECK,
+            payload={"mixed_set": {1, "z", 2.5, "a"}, "str_set": {"d", "b", "a", "c"}},
+            source="determinism_test",
+        )
+        dumps = [json.dumps(ev.to_dict(), allow_nan=False) for _ in range(10)]
+        assert len(set(dumps)) == 1
+
+    def test_cross_process_pythonhashseed_determinism_event_and_unified_market_event(self) -> None:
+        """Set serialization order stays identical across distinct PYTHONHASHSEED processes."""
+        import os
+        import subprocess
+        import sys
+
+        script = (
+            "import json; "
+            "from app.core.events import Event, EventType; "
+            "from app.market.coordinator import UnifiedMarketDataEvent, MarketStreamType; "
+            "ev = Event.create(event_type=EventType.SYSTEM_HEALTH_CHECK, correlation_id='fixed-corr', "
+            "source='src', payload={'s': {'zulu', 'alpha', 'mike', 'bravo'}, 'm': {10, 'b', 2.5, 'a'}}); "
+            "ev_d = ev.to_dict(); ev_d.pop('event_id', None); ev_d.pop('timestamp', None); ev_d.pop('iso_timestamp', None); "
+            "um = UnifiedMarketDataEvent(symbol='RELIANCE', stream_type=MarketStreamType.QUOTE, "
+            "exchange_timestamp=1700000000.0, received_timestamp=1700000000.1, event_id='um-1', "
+            "payload={'tags': {'omega', 'alpha', 'theta', 'beta'}}); "
+            "print(json.dumps({'ev': ev_d, 'um': um.to_dict()}, allow_nan=False))"
+        )
+        outputs = []
+        for seed in ("1", "42", "9999"):
+            env = dict(os.environ)
+            env["PYTHONHASHSEED"] = seed
+            res = subprocess.run(
+                [sys.executable, "-c", script],
+                capture_output=True,
+                text=True,
+                check=True,
+                env=env,
+            )
+            outputs.append(res.stdout.strip())
+        assert len(set(outputs)) == 1
+        parsed = json.loads(outputs[0])
+        assert parsed["ev"]["payload"]["s"] == ["alpha", "bravo", "mike", "zulu"]
+        assert parsed["um"]["payload"]["tags"] == ["alpha", "beta", "omega", "theta"]

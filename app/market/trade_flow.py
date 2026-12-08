@@ -19,6 +19,7 @@ STRICT INVARIANTS:
 
 from __future__ import annotations
 
+import bisect
 import collections
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -26,10 +27,11 @@ from enum import Enum
 import math
 import threading
 import time
-from typing import Any, Deque, Dict, List, Optional, Sequence, Tuple, Union
+from typing import Any, Callable, Deque, Dict, List, Optional, Sequence, Tuple, Union
 
 from app.core.exceptions import ValidationError
 from app.core.logging_config import get_logger
+from app.market._publication import OrderedSymbolPublisher
 from app.market.models import AggressorSide, TradeTick
 
 logger = get_logger("market.trade_flow")
@@ -315,15 +317,21 @@ class _SymbolTradeFlowState:
         # State tracking
         self.tfi_ewma: Optional[float] = None
         self.last_trade_price: Optional[float] = None
+        self.last_exchange: str = ""
         self.last_timestamp: float = 0.0
+        # Highest accepted-order sequence watermark (never poisoned by out-of-order disagreements)
         self.last_sequence_number: Optional[int] = None
+        self.observed_sequence_number: Optional[int] = None
+        self.analytics_version: int = 0
 
         # Fault tracking
         self.duplicates_rejected = 0
         self.sequence_gaps_detected = 0
         self.out_of_order_count = 0
 
-        # Rolling ring buffer
+        # Rolling ring buffer (chronologically ordered, count-based over last `rolling_window_size` unique chronological trades)
+        self._arrival_counter: int = 0
+        self._rolling_entries: List[Tuple[Tuple[float, int, int, int], TradeTick]] = []
         self.rolling_window: Deque[TradeTick] = collections.deque(maxlen=self.rolling_window_size)
         self.seen_trade_ids: collections.OrderedDict[str, None] = collections.OrderedDict()
         self._max_seen_ids = 5000
@@ -335,9 +343,11 @@ class _SymbolTradeFlowState:
 class TradeFlowEngine:
     """Thread-safe, deterministic, read-only Trade Flow Analytics coordinator.
 
-    Maintains per-symbol execution volume, computes cumulative and rolling TFI,
-    tracks EWMA smoothing, detects duplicates/discontinuities, and optionally
-    publishes events over the KAISER EventBus.
+    Maintains per-symbol execution volume, computes cumulative and count-based
+    chronological rolling-window TFI, updates arrival-order EWMA smoothing strictly
+    on unique (non-duplicate) trades, tracks accepted-order sequence/timestamp
+    watermarks without poisoning on out-of-order disagreements, and publishes
+    events monotonically per symbol via OrderedSymbolPublisher.
     """
 
     def __init__(
@@ -347,6 +357,7 @@ class TradeFlowEngine:
         imbalance_threshold: float = 0.05,
         event_bus: Optional[Any] = None,
         name: str = "trade_flow_engine",
+        max_pending_publications: int = 1024,
     ) -> None:
         self.name = name
         if rolling_window_size <= 0:
@@ -360,6 +371,11 @@ class TradeFlowEngine:
         self._states: Dict[str, _SymbolTradeFlowState] = {}
         self._latest_analytics: Dict[str, TradeFlowAnalytics] = {}
         self._total_ticks_processed = 0
+        self._publisher = OrderedSymbolPublisher(
+            max_pending_per_symbol=max_pending_publications,
+            name=f"{name}_publisher",
+        )
+        self._before_publish_hook: Optional[Callable[[str, int], None]] = None
 
     @property
     def total_ticks_processed(self) -> int:
@@ -429,10 +445,12 @@ class TradeFlowEngine:
         """Process an incoming TradeTick deterministically.
 
         Guarantees:
-        - Rejects duplicate trade IDs without updating cumulative volume.
+        - Rejects duplicate trade IDs without updating cumulative volume, EWMA, or EventBus.
         - Preserves UNKNOWN aggressor volume without classifying as buy or sell.
-        - Calculates cumulative TFI, rolling window TFI, and EWMA.
-        - Thread-safe and publishes EventBus event if configured.
+        - Calculates cumulative TFI, count-based chronological rolling window TFI, and
+          arrival-order EWMA over cumulative TFI on accepted unique trades only.
+        - Protects accepted sequence and timestamp watermarks from out-of-order poisoning.
+        - Thread-safe and publishes EventBus events monotonically per symbol if configured.
 
         Args:
             tick: Validated TradeTick instance.
@@ -440,25 +458,57 @@ class TradeFlowEngine:
         Returns:
             TradeFlowAnalytics: Updated analytics for the instrument.
         """
+        pub_symbol = tick.symbol
+        pub_rev = 0
+        before_hook: Optional[Callable[[str, int], None]] = None
+
         with self._lock:
             state = self._get_or_create_state(tick.symbol)
 
-            # 1. Deduplication Guard
+            # 1. Deduplication Guard (pure snapshot refresh, zero EWMA mutation, no EventBus emission)
             if tick.trade_id in state.seen_trade_ids:
                 state.duplicates_rejected += 1
                 logger.debug("Duplicate trade tick rejected for %s: id=%s", tick.symbol, tick.trade_id)
-                analytics = self._build_analytics_snapshot(state, state.last_timestamp or tick.timestamp, tick.exchange)
-                self._latest_analytics[tick.symbol] = analytics
+                analytics = self._build_analytics_snapshot(
+                    state,
+                    state.last_timestamp or tick.timestamp,
+                    state.last_exchange or tick.exchange,
+                )
+                self._latest_analytics[state.symbol] = analytics
                 return analytics
 
-            # Record seen trade_id
+            # Record seen trade_id with bounded eviction
             state.seen_trade_ids[tick.trade_id] = None
             if len(state.seen_trade_ids) > state._max_seen_ids:
                 state.seen_trade_ids.popitem(last=False)
 
-            # 2. Sequence Continuity Check
+            # 2. Evaluate sequence & timestamp ordering BEFORE advancing accepted watermarks
             if tick.sequence_number is not None:
-                if state.last_sequence_number is not None:
+                state.observed_sequence_number = (
+                    tick.sequence_number
+                    if state.observed_sequence_number is None
+                    else max(state.observed_sequence_number, tick.sequence_number)
+                )
+
+            is_out_of_order_seq = (
+                tick.sequence_number is not None
+                and state.last_sequence_number is not None
+                and tick.sequence_number < state.last_sequence_number
+            )
+            is_out_of_order_ts = state.last_timestamp > 0 and tick.timestamp < state.last_timestamp
+            is_out_of_order = is_out_of_order_seq or is_out_of_order_ts
+
+            if is_out_of_order:
+                state.out_of_order_count += 1
+                if is_out_of_order_seq:
+                    logger.warning(
+                        "Out-of-order sequence for %s: prior %s, got %s",
+                        tick.symbol,
+                        state.last_sequence_number,
+                        tick.sequence_number,
+                    )
+            else:
+                if tick.sequence_number is not None and state.last_sequence_number is not None:
                     expected = state.last_sequence_number + 1
                     if tick.sequence_number > expected:
                         state.sequence_gaps_detected += 1
@@ -468,26 +518,23 @@ class TradeFlowEngine:
                             expected,
                             tick.sequence_number,
                         )
-                    elif tick.sequence_number < state.last_sequence_number:
-                        state.out_of_order_count += 1
-                        logger.warning(
-                            "Out-of-order sequence for %s: prior %d, got %d",
-                            tick.symbol,
-                            state.last_sequence_number,
-                            tick.sequence_number,
-                        )
-                state.last_sequence_number = tick.sequence_number
+                if tick.sequence_number is not None:
+                    state.last_sequence_number = (
+                        tick.sequence_number
+                        if state.last_sequence_number is None
+                        else max(state.last_sequence_number, tick.sequence_number)
+                    )
+                state.last_timestamp = max(state.last_timestamp, tick.timestamp)
 
-            # 3. Timestamp Ordering Check
-            if state.last_timestamp > 0 and tick.timestamp < state.last_timestamp:
-                state.out_of_order_count += 1
-            state.last_timestamp = max(state.last_timestamp, tick.timestamp)
-
-            # 4. Volume and Price Accumulation
+            # 3. Volume and Price Accumulation (protect latest price/exchange from stale regression)
             vol = tick.volume
             state.total_volume = round(state.total_volume + vol, 4)
             state.trade_count += 1
-            state.last_trade_price = tick.price
+            if not is_out_of_order or state.last_trade_price is None:
+                state.last_trade_price = tick.price
+                state.last_exchange = tick.exchange
+                if state.last_timestamp == 0.0:
+                    state.last_timestamp = tick.timestamp
             state.total_traded_value = round(state.total_traded_value + (tick.price * vol), 4)
 
             # Route by aggressor side — UNKNOWN is strictly preserved and never inferred
@@ -498,29 +545,87 @@ class TradeFlowEngine:
             else:
                 state.unknown_volume = round(state.unknown_volume + vol, 4)
 
-            # 5. Append to Rolling Window
-            state.rolling_window.append(tick)
+            # 4. Insert into Rolling Window preserving strict chronological order
+            state._arrival_counter += 1
+            sort_key = (
+                tick.timestamp,
+                1 if tick.sequence_number is not None else 0,
+                tick.sequence_number if tick.sequence_number is not None else 0,
+                state._arrival_counter,
+            )
+            bisect.insort(state._rolling_entries, (sort_key, tick))
+            if len(state._rolling_entries) > state.rolling_window_size:
+                state._rolling_entries = state._rolling_entries[-state.rolling_window_size:]
+            state.rolling_window = collections.deque(
+                (entry[1] for entry in state._rolling_entries),
+                maxlen=state.rolling_window_size,
+            )
 
-            # 6. Build Immutable Analytics Snapshot
-            analytics = self._build_analytics_snapshot(state, tick.timestamp, tick.exchange)
-            self._latest_analytics[tick.symbol] = analytics
+            # 5. Arrival-order EWMA update (strictly on accepted unique ticks, never duplicates)
+            cum_tfi, _ = calculate_trade_flow_imbalance(
+                state.buy_volume,
+                state.sell_volume,
+                threshold=self.imbalance_threshold,
+            )
+            state.tfi_ewma = calculate_ewma(
+                current_value=cum_tfi,
+                prior_ewma=state.tfi_ewma,
+                alpha=state.ewma_alpha,
+            )
+
+            # 6. Build Immutable Analytics Snapshot (monotonically non-regressing timestamp)
+            state.analytics_version += 1
+            pub_rev = state.analytics_version
+            pub_symbol = state.symbol
+            snap_ts = state.last_timestamp if state.last_timestamp > 0 else tick.timestamp
+            analytics = self._build_analytics_snapshot(
+                state,
+                snap_ts,
+                state.last_exchange or tick.exchange,
+            )
+            self._latest_analytics[state.symbol] = analytics
             self._total_ticks_processed += 1
 
-            # 7. Dispatch Event if EventBus attached
+            # Enqueue ordered publication under lock so EventBus order matches analytics_version
             if self.event_bus is not None:
-                try:
+                pub_epoch = self._publisher.current_epoch
+                event_payload = analytics.to_dict()
+                engine_name = self.name
+                bus_ref = self.event_bus
+
+                def _emit_event(
+                    _payload: Dict[str, Any] = event_payload,
+                    _sym: str = pub_symbol,
+                    _rev: int = pub_rev,
+                    _epoch: int = pub_epoch,
+                ) -> None:
                     from app.core.events import Event, EventType
                     evt_type = getattr(EventType, "TRADE_FLOW_ANALYTICS_UPDATED", "TRADE_FLOW_ANALYTICS_UPDATED")
                     event = Event.create(
                         event_type=evt_type,
-                        payload=analytics.to_dict(),
-                        source=self.name,
+                        payload=_payload,
+                        metadata={"symbol": _sym, "analytics_version": _rev, "epoch": _epoch},
+                        source=engine_name,
                     )
-                    self.event_bus.publish(event)
-                except Exception as err:
-                    logger.error("Failed to publish trade flow analytics event: %s", err)
+                    bus_ref.publish(event)
 
-            return analytics
+                self._publisher.enqueue(
+                    symbol=pub_symbol,
+                    epoch=pub_epoch,
+                    revision=pub_rev,
+                    event_bus_fn=_emit_event,
+                )
+                before_hook = self._before_publish_hook
+
+        # 7. Drain queued publications outside all engine locks
+        if self.event_bus is not None and pub_rev > 0:
+            try:
+                if before_hook is not None:
+                    before_hook(pub_symbol, pub_rev)
+            finally:
+                self._publisher.drain(pub_symbol)
+
+        return analytics
 
     def _build_analytics_snapshot(
         self,
@@ -528,19 +633,12 @@ class TradeFlowEngine:
         timestamp: float,
         exchange: str,
     ) -> TradeFlowAnalytics:
-        """Internal helper to calculate snapshot metrics from state."""
+        """Pure read-only helper to calculate immutable TradeFlowAnalytics snapshot from state."""
         # Cumulative TFI
         cum_tfi, cum_interp = calculate_trade_flow_imbalance(
             state.buy_volume,
             state.sell_volume,
             threshold=self.imbalance_threshold,
-        )
-
-        # EWMA of TFI
-        state.tfi_ewma = calculate_ewma(
-            current_value=cum_tfi,
-            prior_ewma=state.tfi_ewma,
-            alpha=state.ewma_alpha,
         )
 
         # Rolling window metrics
@@ -570,7 +668,7 @@ class TradeFlowEngine:
             exchange=exchange,
             timestamp=timestamp,
             trade_flow_imbalance=cum_tfi,
-            tfi_ewma=state.tfi_ewma,
+            tfi_ewma=state.tfi_ewma if state.tfi_ewma is not None else cum_tfi,
             rolling_tfi=roll_tfi,
             total_traded_volume=round(state.total_volume, 4),
             buy_aggressor_volume=round(state.buy_volume, 4),
@@ -598,9 +696,14 @@ class TradeFlowEngine:
         with self._lock:
             return self._latest_analytics.get(symbol.strip().upper())
 
+    def get_publication_diagnostics(self) -> Dict[str, int]:
+        """Return bounded ordered-publication telemetry for this TradeFlowEngine."""
+        return self._publisher.get_diagnostics()
+
     def clear(self) -> None:
-        """Clear all in-memory trade flow state."""
+        """Clear all in-memory trade flow state and fence any pending publications."""
         with self._lock:
+            self._publisher.reset()
             self._states.clear()
             self._latest_analytics.clear()
             self._total_ticks_processed = 0
